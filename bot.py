@@ -263,8 +263,28 @@ class Handler(BaseHTTPRequestHandler):
             super().log_message(fmt, *args)
 
 
+def keep_warm():
+    """Free hosts (e.g. Render free tier) sleep after ~15 min without inbound traffic, and a
+    sleeping bot loses its in-memory context and can miss the judge's health checks. If the host
+    exposes our public URL, ping our own /v1/healthz every 10 minutes. No payload data leaves."""
+    url = os.environ.get("KEEPALIVE_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+    if not url:
+        return
+    import urllib.request
+
+    def loop():
+        while True:
+            time.sleep(600)
+            try:
+                urllib.request.urlopen(url.rstrip("/") + "/v1/healthz", timeout=20).read()
+            except Exception:
+                pass
+    threading.Thread(target=loop, daemon=True).start()
+
+
 def main():
     port = int(os.environ.get("PORT", "8080"))
+    keep_warm()
     srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     srv.daemon_threads = True
     print(f"Vera bot listening on 0.0.0.0:{port}", flush=True)
