@@ -12,7 +12,7 @@ Design:
 from __future__ import annotations
 
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 # ----------------------------------------------------------------------------
 # Small helpers
@@ -24,6 +24,8 @@ HINDI_CITIES = {"delhi", "jaipur", "lucknow", "chandigarh", "mumbai", "pune",
 
 CAT_LABEL = {"dentists": "dental clinics", "salons": "salons", "restaurants": "restaurants",
              "gyms": "gyms", "pharmacies": "pharmacies"}
+CAT_SINGULAR = {"dentists": "dental clinic", "salons": "salon", "restaurants": "restaurant",
+                "gyms": "gym", "pharmacies": "pharmacy"}
 CAT_PEOPLE = {"dentists": "patients", "salons": "clients", "restaurants": "regulars",
               "gyms": "members", "pharmacies": "customers"}
 
@@ -71,6 +73,35 @@ def parse_date(s):
             return date.fromisoformat(str(s)[:10])
         except ValueError:
             return None
+
+
+def world_date(trigger: dict, now):
+    """The date to reason in. Normally the tick's `now`. If `now` is already past the
+    trigger's own expiry, the caller's clock and the trigger's world disagree (e.g. a
+    wall-clock harness replaying an April dataset in December); then reason in the
+    trigger's timeframe so seasons, countdowns and advice stay consistent with its payload."""
+    exp = parse_date(trigger.get("expires_at"))
+    if now is None or exp is None or now <= exp:
+        return now
+    pl = trigger.get("payload") or {}
+    for dk, nk in (("date", "days_until"), ("wedding_date", "days_to_wedding")):
+        d, n = parse_date(pl.get(dk)), pl.get(nk)
+        if d and isinstance(n, int):
+            return d - timedelta(days=n)
+    blob = f"{trigger.get('id', '')} {trigger.get('suppression_key', '')}"
+    m = re.search(r"(20\d\d)[-_](\d\d)[-_](\d\d)", blob)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            pass
+    m = re.search(r"(20\d\d)-W(\d\d)", blob)
+    if m:
+        try:
+            return date.fromisocalendar(int(m.group(1)), int(m.group(2)), 1)
+        except ValueError:
+            pass
+    return exp - timedelta(days=30)
 
 
 def fmt_date(d, year=False) -> str:
@@ -238,10 +269,16 @@ def perf_findings(x: Ctx):
         mine, theirs = p.get(metric), peer.get(peer_key)
         if isinstance(mine, (int, float)) and isinstance(theirs, (int, float)) and theirs:
             ratio = mine / theirs
-            (gaps if ratio < 0.9 else leads).append((ratio, metric, mine, theirs))
+            if ratio < 0.9:
+                gaps.append((ratio, metric, mine, theirs))
+            elif ratio > 1.05:
+                leads.append((ratio, metric, mine, theirs))
     ctr, pctr = p.get("ctr"), peer.get("avg_ctr")
     if isinstance(ctr, (int, float)) and isinstance(pctr, (int, float)) and pctr:
-        (gaps if ctr < pctr * 0.9 else leads).append((ctr / pctr, "ctr", ctr, pctr))
+        if ctr < pctr * 0.9:
+            gaps.append((ctr / pctr, "ctr", ctr, pctr))
+        elif ctr > pctr * 1.05:
+            leads.append((ctr / pctr, "ctr", ctr, pctr))
     dips.sort()
     spikes.sort(reverse=True)
     gaps.sort()
@@ -253,14 +290,14 @@ def gap_sentence(x: Ctx, g):
     ratio, metric, mine, theirs = g
     if metric == "ctr":
         return f"only {pct(mine)} of people who see your listing act on it, vs {pct(theirs)} for similar {x.label}"
-    return f"your {metric} are {num(mine)} in the last 30 days vs a {num(theirs)} average for similar {x.label}"
+    return f"your {metric} are {num(mine)} in the last 30 days vs an average of {num(theirs)} for similar {x.label}"
 
 
 def lead_sentence(x: Ctx, g):
     ratio, metric, mine, theirs = g
     if metric == "ctr":
         return f"{pct(mine)} of people who see your listing act on it — above the {pct(theirs)} average for similar {x.label}"
-    return f"{num(mine)} {metric} in 30 days vs a {num(theirs)} average for similar {x.label}"
+    return f"{num(mine)} {metric} in 30 days vs an average of {num(theirs)} for similar {x.label}"
 
 
 # ----------------------------------------------------------------------------
@@ -403,8 +440,27 @@ def h_category_seasonal(x: Ctx):
         main += f" — for your {num(total)} customers." if total else "."
     cta = x.cta("Want me to send that note out under your name this week? Reply YES.",
                 "Yeh note aapke naam se is hafte bhej doon? Reply YES.")
-    return dict(main=main, cta=cta, cta_type="binary_yes_no", offer="the summer customer note sent under your pharmacy's name",
+    return dict(main=main, cta=cta, cta_type="binary_yes_no", offer="the summer customer note under your pharmacy's name",
                 why="Seasonal demand trigger with exact % shifts from payload; turns it into a shelf action + reusable customer content; single YES.")
+
+
+def season_word(d) -> str:
+    m = d.month if d else 4
+    return "summer " if m in (4, 5, 6) else "monsoon " if m in (7, 8, 9) else "winter " if m in (11, 12, 1, 2) else ""
+
+
+def seasonal_item_fits(item, now) -> bool:
+    """A dated seasonal digest item (e.g. id d_2026W17_...) only applies within ~2 months of its date."""
+    if not item or now is None:
+        return bool(item)
+    m = re.search(r"(20\d\d)W(\d\d)", str(item.get("id", "")))
+    if not m:
+        return True
+    try:
+        d = date.fromisocalendar(int(m.group(1)), int(m.group(2)), 1)
+    except ValueError:
+        return True
+    return abs((now - d).days) <= 60
 
 
 def _beat_for_month(x: Ctx, month: int):
@@ -446,7 +502,7 @@ def h_festival(x: Ctx):
             main += f" A {offer['title']} offer now captures the current window."
             cta = x.cta(f"Want me to set up {offer['title']} now and remind you about {fest} planning 6 weeks before? Reply YES.",
                         f"{offer['title']} abhi live kar doon, aur {fest} planning ka reminder 6 hafte pehle? Reply YES.")
-            promised = f"{offer['title']} live now plus a {fest} planning reminder"
+            promised = f"the {offer['title']} offer plus a {fest} planning reminder"
         else:
             cta = x.cta(f"Want a {fest} plan drafted now so it's ready 6 weeks before? Reply YES.")
             promised = f"a {fest} plan drafted in advance"
@@ -467,7 +523,7 @@ def h_festival(x: Ctx):
         main = f"{x.sal}, the season is turning for {x.label} — {beat['note']} ({beat['month_range']})."
         cat_off = x.active_offers[0] if x.active_offers else None
         item = x.digest(kinds=("seasonal",))
-        if item and item.get("actionable"):
+        if seasonal_item_fits(item, x.now) and item.get("actionable"):
             main += f" Practical move ({item.get('source', 'category data')}): {item['actionable'][0].lower() + item['actionable'][1:]}."
         if cat_off:
             main += f" Your {cat_off} offer is the natural hook for it."
@@ -614,11 +670,12 @@ def h_perf(x: Ctx, direction: str):
             if churn and peer_churn and members and churn > peer_churn:
                 extra = round(members * (churn - peer_churn))
                 main += f" The real lever now is retention: churn is {pct(churn)}/month vs {pct(peer_churn)} for peer {x.label} — on {members} members that's ~{extra} extra lost every month."
-            if item and item.get("actionable"):
+            if seasonal_item_fits(item, x.now) and item.get("actionable"):
                 main += f" Also: {item['actionable'][0].lower() + item['actionable'][1:]}."
-            cta = x.cta(f"Want me to draft a 6-week summer challenge to keep current {x.people} coming? Reply YES.",
-                        f"Current {x.people} ko engaged rakhne ke liye 6-week summer challenge draft kar doon? Reply YES.")
-            offer = f"a 6-week summer challenge for current {x.people}"
+            season = season_word(x.now)
+            cta = x.cta(f"Want me to draft a 6-week {season}challenge to keep current {x.people} coming? Reply YES.",
+                        f"Current {x.people} ko engaged rakhne ke liye 6-week {season}challenge draft kar doon? Reply YES.")
+            offer = f"a 6-week {season}challenge for current {x.people}"
             why = "Seasonal dip: reframed as expected using category seasonal data; pivoted to retention with merchant churn vs peer; single YES."
         else:
             issues = x.issues()
@@ -630,7 +687,7 @@ def h_perf(x: Ctx, direction: str):
                     main += f" Fastest fix is a live offer — {off['title']} is a simple entry offer for {x.label}."
                     cta = x.cta(f"Want me to put {off['title']} live on your listing today? Reply YES.",
                                 f"Aaj hi {off['title']} listing pe live kar doon? Reply YES.")
-                    offer = f"{off['title']} live on your listing"
+                    offer = f"the {off['title']} offer on your listing"
                 else:
                     cta = x.cta("Want me to fix these on your listing today? Reply YES.")
                     offer = "fixes to your listing"
@@ -673,7 +730,28 @@ def h_renewal(x: Ctx):
     days = x.p.get("days_remaining", _g(x.m, "subscription", "days_remaining"))
     plan = x.p.get("plan", _g(x.m, "subscription", "plan", default="current"))
     amt = x.p.get("renewal_amount")
-    main = f"{x.sal}, your {plan} plan ends in {days} days" + (f" ({rupees(amt)} to renew)." if amt else ".")
+    if isinstance(days, (int, float)) and days <= 0:
+        when = "ends today"
+    elif days == 1:
+        when = "ends tomorrow"
+    else:
+        when = f"ends in {days} days"
+    main = f"{x.sal}, your {plan} plan {when}" + (f" ({rupees(amt)} to renew)." if amt else ".")
+    if isinstance(days, (int, float)) and days > 45:
+        main = f"{x.sal}, no renewal decision needed yet — your {plan} plan runs another {days} days. Good time for a quick health check:"
+        dips, _, gaps, _ = perf_findings(x)
+        issues = x.issues()
+        bits = ([f"{dips[0][1]} are down {pct(dips[0][0])} this week"] if dips else []) + issues[:2]
+        if bits:
+            main += " " + ", ".join(bits) + "."
+            cta = x.cta("Want me to start on the first fix this week? Reply YES.", "Is hafte pehla fix shuru kar doon? Reply YES.")
+            offer = "the first fix on your listing"
+        else:
+            main = main.replace(" Good time for a quick health check:", " Your listing is in good shape.")
+            cta = x.cta("Want a one-line monthly summary of how your listing is doing? Reply YES.")
+            offer = "a monthly listing summary"
+        return dict(main=main, cta=cta, cta_type="binary_yes_no", offer=offer,
+                    why="Renewal trigger but expiry is far off: no hard sell; used it as a health check on the merchant's own numbers; single YES.")
     dips, _, gaps, _ = perf_findings(x)
     issues = x.issues()
     if dips or issues:
@@ -685,7 +763,7 @@ def h_renewal(x: Ctx):
         main += " " + ", ".join(bits) + ". Renewing without fixing these won't pay back — fixing them first will."
         cta = x.cta("Want me to start on the first fix this week, before the renewal date? Reply YES.",
                     "Renewal se pehle is hafte pehla fix shuru kar doon? Reply YES.")
-        offer = "the first fix (" + (issues[0] if issues else "a fresh offer") + ") started this week"
+        offer = "the first fix on your listing"
     else:
         calls = x.perf.get("calls")
         main += f" In the last 30 days your listing drove {num(calls)} calls and {num(x.perf.get('directions'))} direction requests." if calls else ""
@@ -777,7 +855,7 @@ def h_competitor(x: Ctx):
                 main += f" against your {x.active_offers[0]}"
         main += "."
     else:
-        main = f"{x.sal}, a new {x.label[:-1] if x.label.endswith('s') else x.label} listing has appeared near {x.locality}."
+        main = f"{x.sal}, a new {CAT_SINGULAR.get(x.slug, 'business')} listing has appeared near {x.locality}."
     pos = x.review_theme("pos")
     neg = x.review_theme("neg")
     main += " Don't match on price —" if their else " Your"
@@ -851,7 +929,7 @@ def h_planning(x: Ctx):
         lines.append("• Google post + Instagram carousel ready to go live once you approve")
         main = "\n".join(lines)
         cta = "Reply CONFIRM and I'll publish the post today, or tell me what to change."
-        offer = "the kids yoga camp post published"
+        offer = "the kids yoga camp post"
         why = "Merchant asked what the program should look like and got a spec; this delivers the ready artifact from that spec and asks only to confirm."
         return dict(main=main, cta=cta, cta_type="binary_confirm_cancel", why=why, offer=offer)
     else:
@@ -977,12 +1055,12 @@ def c_recall(x: Ctx):
         body = f"{hi} {x.biz} se message."
         if last:
             body += f" Aapki last visit {fmt_date(last)} ko thi"
-            body += f", toh {svc or 'check-up'} {fmt_date(due)} tak due hai." if due else f" — {svc or 'check-up'} ka time ho gaya hai."
+            body += f", toh {svc or 'check-up'} {fmt_date(due)} tak due hai." if due else (f" — {svc} ka time ho gaya hai." if svc else (" — check-up ka time ho gaya hai." if x.slug == "dentists" else " — agli visit ka time ho gaya hai."))
         if slots:
             body += f" Aapke liye {len(slots)} slot{'s' if len(slots) > 1 else ''} rakhe hain: " + " ya ".join(slots) + "."
         if price_offer:
             body += f" Offer: {price_offer}."
-        cta = ("Reply " + ", ".join(f"{i + 1} for {s.split(',')[0]}" for i, s in enumerate(slots)) + ", ya apna time batayein.") if slots else "Reply YES aur hum slot fix kar denge."
+        cta = ("Reply " + ", ".join(f"{i + 1} for {s.split(',')[0]}" for i, s in enumerate(slots)) + ", ya apna time batayein.") if slots else ("Reply YES aur hum aapki regular dawaiyan ready rakhenge." if x.slug == "pharmacies" else "Reply YES aur hum slot fix kar denge.")
     else:
         body = f"{hi} {x.biz} here."
         if last:
@@ -992,9 +1070,9 @@ def c_recall(x: Ctx):
             body += " We've kept " + " or ".join(slots) + " for you."
         if price_offer:
             body += f" Current offer: {price_offer}."
-        cta = ("Reply " + ", ".join(f"{i + 1} for {s.split(',')[0]}" for i, s in enumerate(slots)) + ", or tell us a time that works.") if slots else "Reply YES and we'll book a slot that suits you."
+        cta = ("Reply " + ", ".join(f"{i + 1} for {s.split(',')[0]}" for i, s in enumerate(slots)) + ", or tell us a time that works.") if slots else ("Reply YES and we'll keep your regular medicines ready." if x.slug == "pharmacies" else "Reply YES and we'll book a slot that suits you.")
     return dict(main=body, cta=cta, cta_type="multi_choice_slot" if slots else "binary_yes_no",
-                offer="booking the recall visit",
+                offer="your recall visit",
                 why="Customer recall: last-visit and due dates from data, real slots from trigger, merchant's actual offer, language preference honoured; booking-style CTA.")
 
 
@@ -1016,6 +1094,7 @@ def c_lapsed(x: Ctx):
         if offer:
             body += f" Wapas shuru karna ho toh {offer} available hai."
         cta = ("Kuch regular dawaiyan chahiye toh reply YES karein — hum ready rakhenge." if x.slug == "pharmacies"
+               else "Reply YES aur hum aapke liye table rakh denge." if x.slug == "restaurants"
                else "Reply YES aur hum aapka slot book kar denge — koi commitment nahi.")
     else:
         body = f"{hi} {sender(x)} here."
@@ -1032,11 +1111,13 @@ def c_lapsed(x: Ctx):
         slot = humanize(_g(x.c, "preferences", "preferred_slots", default="") or "")
         if x.slug == "pharmacies":
             cta = "Reply YES if you'd like us to keep your regular medicines ready."
+        elif x.slug == "restaurants":
+            cta = "Reply YES and we'll keep a table for you this week."
         elif months or offer:
             cta = f"Reply YES and we'll book your first one{(' on a ' + slot + ' slot') if slot else ''} — no commitment."
         else:
             cta = f"Reply YES and we'll book your next visit{(' on a ' + slot + ' slot') if slot else ''} — no commitment."
-    return dict(main=body, cta=cta, cta_type="binary_yes_no", offer="booking the customer's first session back",
+    return dict(main=body, cta=cta, cta_type="binary_yes_no", offer="your next visit",
                 why="Lapsed customer: no-guilt framing, time since last visit from data, merchant's real offer, preferred slot honoured; single no-commitment YES.")
 
 
@@ -1060,11 +1141,13 @@ def c_wedding(x: Ctx):
         body += f", well before the {beat['month_range']} rush when bridal bookings run about 4x normal." if beat and "4x" in beat.get("note", "") else "."
     slot = humanize(_g(x.c, "preferences", "preferred_slots", default="") or "")
     cta = f"Want us to hold a {slot.capitalize() if slot else ''} slot next week to plan it with you? Reply YES.".replace("hold a  slot", "hold a slot")
-    return dict(main=body, cta=cta, cta_type="binary_yes_no", offer="holding a planning slot for the bridal skin-prep",
+    return dict(main=body, cta=cta, cta_type="binary_yes_no", offer="a slot to plan your bridal skin-prep",
                 why="Bridal follow-up: wedding countdown + trial date from data; seasonal rush from category; preferred Saturday honoured; no invented package price.")
 
 
 def c_trial(x: Ctx):
+    if x.slug in ("pharmacies", "restaurants") and not x.p.get("next_session_options"):
+        return c_lapsed(x)
     hi, name, parent, lang = c_open(x)
     td = parse_date(x.p.get("trial_date") or _g(x.c, "relationship", "last_visit"))
     opts = [o.get("label") for o in x.p.get("next_session_options") or [] if o.get("label")]
@@ -1079,7 +1162,7 @@ def c_trial(x: Ctx):
         if off:
             body += f" If you'd like to continue, {off} is open."
         cta = "Reply YES and we'll set up the next session."
-    return dict(main=body, cta=cta, cta_type="binary_yes_no", offer="saving a spot in the next session",
+    return dict(main=body, cta=cta, cta_type="binary_yes_no", offer="a spot in the next session",
                 why="Trial follow-up: trial date + real next-session slot from trigger; addressed to parent when the customer is a child; single YES.")
 
 
@@ -1131,7 +1214,7 @@ def c_refill(x: Ctx):
         if deliv and saved:
             body += f" {deliv} to your saved address."
         cta = "Reply YES to confirm, or tell us if anything has changed."
-    return dict(main=body, cta=cta, cta_type="binary_yes_no", offer="dispatching the refill",
+    return dict(main=body, cta=cta, cta_type="binary_yes_no", offer="your refill",
                 why="Chronic refill: molecules + run-out date from trigger, merchant's real senior/delivery offers; cross-checks the active atorvastatin recall; respectful Hindi for a senior via family phone.")
 
 
@@ -1139,15 +1222,18 @@ def c_appointment(x: Ctx):
     hi, name, parent, lang = c_open(x)
     when = x.p.get("appointment_label") or x.p.get("slot_label")
     if lang in ("hinglish", "hindi"):
-        body = f"{hi} {x.biz} se reminder: kal aapka appointment hai" + (f" — {when}." if when else ".")
+        thing = "table booking" if x.slug == "restaurants" else "appointment"
+        verb = "aapki table booking" if x.slug == "restaurants" else "aapka appointment"
+        body = f"{hi} {x.biz} se reminder: kal {verb} hai" + (f" — {when}." if when else ".")
         cta = "Reply 1 to confirm, 2 to reschedule."
     else:
-        body = f"{hi} A quick reminder from {x.biz}: your appointment is tomorrow" + (f" — {when}." if when else ".")
+        thing = "table booking" if x.slug == "restaurants" else "appointment"
+        body = f"{hi} A quick reminder from {x.biz}: your {thing} is tomorrow" + (f" — {when}." if when else ".")
         loc = x.locality
         if loc:
             body += f" We're in {loc}."
         cta = "Reply 1 to confirm or 2 to reschedule."
-    return dict(main=body, cta=cta, cta_type="multi_choice_slot", offer="confirming the appointment",
+    return dict(main=body, cta=cta, cta_type="multi_choice_slot", offer="your appointment",
                 why="Appointment reminder: no time in payload so none invented; simple confirm/reschedule choice.")
 
 
@@ -1172,12 +1258,23 @@ def consent_ok(c) -> bool:
     return True
 
 
+CONSENT_PHRASE = {
+    "recall_due": "a recall reminder",
+    "appointment_tomorrow": "an appointment reminder for tomorrow",
+    "chronic_refill_due": "a refill reminder",
+    "trial_followup": "a follow-up after their trial",
+    "customer_lapsed_soft": "a we-miss-you note",
+    "customer_lapsed_hard": "a we-miss-you note",
+    "wedding_package_followup": "a bridal follow-up",
+}
+
+
 def h_consent_block(x: Ctx):
     """Customer can't be messaged: tell the merchant instead (restraint + usefulness)."""
     name, parent = cust_name(x.c) if x.c else ("", None)
-    kind = humanize(x.t.get("kind", "follow-up"))
-    who = name or "one customer"
-    main = f"{x.sal}, {who} is due for a {kind.replace('customer ', '')} message, but hasn't opted in to reminders, so I haven't messaged them."
+    what = CONSENT_PHRASE.get(x.t.get("kind", ""), "a follow-up message")
+    who = name or f"one of your {x.people}"
+    main = f"{x.sal}, {who} is due for {what}, but hasn't opted in to WhatsApp reminders, so I haven't messaged them."
     cta = x.cta("Want me to add a reminder opt-in line to your next bill/WhatsApp instead? Reply YES.",
                 "Agle bill/WhatsApp mein reminder opt-in line add kar doon? Reply YES.")
     return dict(main=main, cta=cta, cta_type="binary_yes_no", offer="a reminder opt-in line for future messages",
@@ -1192,6 +1289,7 @@ def compose(category: dict, merchant: dict, trigger: dict, customer: dict | None
             now=None, store: dict | None = None) -> dict:
     if isinstance(now, str):
         now = parse_date(now)
+    now = world_date(trigger, now)
     x = Ctx(category, merchant, trigger, customer, now, store)
     kind = trigger.get("kind", "")
     customer_scope = trigger.get("scope") == "customer" or bool(trigger.get("customer_id"))

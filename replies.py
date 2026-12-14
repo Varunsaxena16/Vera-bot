@@ -114,7 +114,10 @@ def respond(conv: dict, merchant_msg: str, merchant_state: dict, from_role: str 
         if stage in ("pitched", "answered"):
             conv["stage"] = "drafting"
             if customer:
-                body = "Done — booked. We'll send a reminder the day before. See you soon!" if not hi else "Ho gaya — booking confirm. Ek din pehle reminder bhej denge. Milte hain!"
+                if offer == "your refill":
+                    body = "Ho gaya — aapki dawaiyan ready rakhenge, pack hote hi message kar denge." if hi else "Done — we'll get your medicines ready and message you as soon as they're packed."
+                else:
+                    body = "Done — booked. We'll send a reminder the day before. See you soon!" if not hi else "Ho gaya — booking confirm. Ek din pehle reminder bhej denge. Milte hain!"
                 conv["stage"] = "closing"
                 return {"action": "send", "body": body, "cta": "none",
                         "rationale": "Customer confirmed; closing the loop with a confirmation, no further asks."}
@@ -124,8 +127,8 @@ def respond(conv: dict, merchant_msg: str, merchant_state: dict, from_role: str 
                     "rationale": "Explicit commitment detected: switched straight to action (no more qualifying questions); next step is a single CONFIRM."}
         if stage == "drafting":
             conv["stage"] = "closing"
-            body = ("Confirmed ✅ Live kar diya. 7 din baad results share karungi." if hi
-                    else "Confirmed ✅ It's live. I'll share how it performed in 7 days.")
+            body = ("Confirmed ✅ Ho gaya. 7 din baad update share karungi." if hi
+                    else "Confirmed ✅ Done. I'll check back in 7 days with how it's going.")
             return {"action": "send", "body": body, "cta": "none",
                     "rationale": "Merchant confirmed the draft; executing and setting a result check-in instead of pitching more."}
         conv["stage"] = "ended"
@@ -135,9 +138,28 @@ def respond(conv: dict, merchant_msg: str, merchant_state: dict, from_role: str 
         return {"action": "wait", "wait_seconds": 3600 * 4,
                 "rationale": "Merchant asked for time; backing off 4 hours rather than pushing."}
 
+    if customer and kind in ("offtopic", "question", "other"):
+        biz = conv.get("biz") or "the team"
+        if kind == "offtopic":
+            ans = "That's outside what we can help with here, sorry!"
+        elif kind == "question":
+            ans = f"Good question — {biz} will go through that with you in person."
+        else:
+            ans = "Thanks for the reply!"
+        if conv.get("stage") == "closing" or len(conv.get("bot_bodies", [])) >= 3:
+            conv["stage"] = "ended"
+            return {"action": "end", "rationale": "Customer thread has run its course; closing without another ask."}
+        conv["stage"] = "answered"
+        body = ans + f" Shall we confirm {offer}? Reply YES."
+        if hi:
+            body = ("Yeh hum yahan help nahi kar payenge, sorry!" if kind == "offtopic" else
+                    f"Achha sawaal — {biz} aapko visit pe detail mein bata denge." if kind == "question" else "Reply ke liye thanks!") + f" {offer.capitalize()} confirm kar dein? Reply YES."
+        return {"action": "send", "body": _dedupe(conv, body), "cta": "binary_yes_no",
+                "rationale": "Customer reply: brief, customer-voice answer (no merchant-side jargon), then one confirm step."}
+
     if kind == "offtopic":
         body = (f"GST/accounts ke liye aapke CA best rahenge — woh mere scope se bahar hai. Wapas apne kaam par: {offer} ready kar doon? Reply YES."
-                if hi else f"That one's best handled by your CA — it's outside what I can help with. Back to where we were: shall I get {offer} ready? Reply YES.")
+                if hi else f"That one's best handled by your CA — it's outside what I can help with. Back to where we were: shall I go ahead with {offer}? Reply YES.")
         conv["stage"] = "answered"
         return {"action": "send", "body": _dedupe(conv, body), "cta": "binary_yes_no",
                 "rationale": "Out-of-scope request politely declined in one line; redirected to the original thread with a single YES."}
@@ -160,7 +182,7 @@ def respond(conv: dict, merchant_msg: str, merchant_state: dict, from_role: str 
             ans = ("Achha sawaal — details draft mein clearly likh dungi taaki aap sab dekh sakein."
                    if hi else "Good question — I'll spell that out in the draft so you can see everything before anything goes live.")
         conv["stage"] = "answered"
-        tail = f" {offer.capitalize()} bhej doon? Reply YES." if hi else f" Shall I send {offer}? Reply YES."
+        tail = f" {offer.capitalize()} ke saath aage badhun? Reply YES." if hi else f" Shall I go ahead with {offer}? Reply YES."
         return {"action": "send", "body": _dedupe(conv, ans + tail), "cta": "binary_yes_no",
                 "rationale": "Answered the merchant's question briefly and honestly, then restated the single pending next step."}
 
@@ -176,7 +198,7 @@ def respond(conv: dict, merchant_msg: str, merchant_state: dict, from_role: str 
         return {"action": "end", "rationale": "Several turns without a clear signal; closing gracefully instead of nudging again."}
     conv["stage"] = "answered"
     body = (f"Samajh gayi. Main {offer} ready kar deti hoon — bas YES bol dijiye." if hi
-            else f"Got it. I can have {offer} ready for you — just reply YES.")
+            else f"Got it. Happy to go ahead with {offer} — just reply YES.")
     return {"action": "send", "body": _dedupe(conv, body), "cta": "binary_yes_no",
             "rationale": "Neutral reply: acknowledged and advanced to the single pending next step."}
 
@@ -190,4 +212,4 @@ def _dedupe(conv, body):
     for a in alts:
         if body + a not in sent:
             return body + a
-    return body + f" [{len(sent)}]"
+    return body.split(" Reply YES")[0] + " — reply YES whenever it suits you."

@@ -32,6 +32,8 @@ Anti-repetition applies per conversation and per merchant.
 
 **Operational:** zero dependencies (standard library HTTP server). The context store is idempotent: a stale or equal version returns 409 and a higher version replaces the old one atomically. Suppression-key dedup, at most 2 merchant-facing sends per merchant per tick, and customer sends wait until that customer's context has arrived. `/v1/teardown` wipes state. No handler can return a 500: any error yields a safe default.
 
+**Clock-safe reasoning:** the bot reasons in the tick's `now`. If `now` is already past a trigger's own `expires_at` (for example, a wall-clock harness replaying an April dataset in December), it reasons in the trigger's timeframe instead, taken from the payload's own countdowns or the date in its id. That way seasons, festival countdowns and advice never contradict each other.
+
 ## Tradeoffs
 
 - Templates are less varied than LLM prose. I traded some fluency for guaranteed grounding and determinism.

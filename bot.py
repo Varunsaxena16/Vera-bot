@@ -41,16 +41,16 @@ def reset_state():
 reset_state()
 
 METADATA = {
-    "team_name": os.environ.get("TEAM_NAME", "Team Vera+"),
-    "team_members": [m.strip() for m in os.environ.get("TEAM_MEMBERS", "Your Name").split(",")],
+    "team_name": os.environ.get("TEAM_NAME", "Varun Saxena"),
+    "team_members": [m.strip() for m in os.environ.get("TEAM_MEMBERS", "Varun Saxena").split(",")],
     "model": os.environ.get("MODEL_NAME", "deterministic-rule-composer (no LLM)"),
     "approach": ("Decide-then-write: code picks the one signal that matters per trigger kind "
                  "(20+ kind handlers, peer-gap/delta fallback for unknown kinds), writes from context-only "
                  "templates (no fabrication, deterministic), consent-aware customer sends, "
                  "rule-based reply router (auto-reply, intent, hostile, off-topic)."),
-    "contact_email": os.environ.get("CONTACT_EMAIL", "you@example.com"),
-    "version": "1.0.0",
-    "submitted_at": os.environ.get("SUBMITTED_AT", "2026-04-26T08:00:00Z"),
+    "contact_email": os.environ.get("CONTACT_EMAIL", "varun.saxena.ug23@nsut.ac.in"),
+    "version": "1.1.0",
+    "submitted_at": os.environ.get("SUBMITTED_AT", "2026-12-15T08:00:00Z"),
 }
 
 
@@ -89,7 +89,10 @@ def h_context(body):
         return 400, {"accepted": False, "reason": "invalid_version", "details": "version must be an integer"}
     with LOCK:
         cur = STATE["ctx"][scope].get(cid)
-        if cur and cur["version"] >= version:
+        if cur and cur["version"] == version:
+            # Spec: re-posting the same version is an idempotent no-op, not an error.
+            return 200, {"accepted": True, "ack_id": f"ack_{cid}_v{version}", "stored_at": utcnow_iso(), "noop": True}
+        if cur and cur["version"] > version:
             return 409, {"accepted": False, "reason": "stale_version", "current_version": cur["version"]}
         STATE["ctx"][scope][cid] = {"version": version, "payload": payload}
     return 200, {"accepted": True, "ack_id": f"ack_{cid}_v{version}", "stored_at": utcnow_iso()}
@@ -145,6 +148,7 @@ def h_tick(body):
                 STATE["convs"][conv_id] = {
                     "merchant_id": mid, "customer_id": cust_id if is_cust else None, "trigger_id": tid,
                     "kind": t.get("kind"), "offer": out["offer"], "stage": "pitched",
+                    "biz": ((merchant.get("identity") or {}).get("name")),
                     "bot_bodies": [out["body"]], "merchant_msgs": [], "is_customer": is_cust,
                 }
                 actions.append({
