@@ -1,5 +1,8 @@
 # Vera+ - magicpin AI Challenge submission
 
+**Live bot:** https://vera-bot-varun.onrender.com — endpoints: `GET /v1/healthz`, `GET /v1/metadata`, `POST /v1/context`, `POST /v1/tick`, `POST /v1/reply` (plus `POST /v1/teardown`). Deployed on Render.
+
+
 ## Approach: decide in code, write from context, never invent
 
 Every message is built in two steps. First, code decides what to say: one handler per trigger kind (20+ kinds) picks the single fact that matters. That fact might be a digest item's numbers, a 7-day delta, a peer gap, a review theme, or a slot. Second, the handler writes the message from templates that only use values present in the four contexts, or simple arithmetic on them (for example, "~5 extra members lost monthly" = 245 × (10% − 8%)).
